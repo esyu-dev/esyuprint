@@ -1,6 +1,6 @@
 pkgname=esyuprint
 pkgver=0.2.0
-pkgrel=1
+pkgrel=3
 pkgdesc='Standalone Omarchy-themed CUPS printer management'
 url='https://github.com/AyeCaptn/esyuprint'
 arch=('x86_64' 'aarch64')

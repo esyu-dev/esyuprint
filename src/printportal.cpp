@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -45,6 +46,10 @@ static QVariantMap initialSettings(const QVariantMap &input) {
     for (const auto &key : allowed)
         if (input.contains(key))
             result[key] = input.value(key).toString();
+    // Applications may pass an unset count that the spin box would only visually clamp to 1.
+    bool validCopies;
+    const int copies = result.value("n-copies").toString().toInt(&validCopies);
+    result["n-copies"] = validCopies && copies >= 1 && copies <= 999 ? QString::number(copies) : "1";
     return result;
 }
 
@@ -123,7 +128,8 @@ uint PrintPortal::Print(const QDBusObjectPath &handle, const QString &app_id, co
     if (!fd.isValid())
         return 2;
     struct stat info;
-    if (::fstat(fd.fileDescriptor(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size > (1LL << 30))
+    if (::fstat(fd.fileDescriptor(), &info) != 0 || (!S_ISREG(info.st_mode) && !S_ISFIFO(info.st_mode)) ||
+        info.st_size < 0 || info.st_size > (1LL << 30))
         return 2;
     return enqueue(handle, app_id, title, {}, {}, options, fd);
 }
@@ -482,19 +488,37 @@ void PrintRequest::submit(bool preview) {
         struct stat info;
         if (::fstat(descriptor.fileDescriptor(), &info) != 0)
             return QString::fromLocal8Bit(std::strerror(errno));
-        if (!S_ISREG(info.st_mode) || info.st_size < 0 || info.st_size > (1LL << 30))
-            return QStringLiteral("esyuprint accepts regular print documents up to 1 GiB.");
+        const bool stream = S_ISFIFO(info.st_mode);
+        if ((!S_ISREG(info.st_mode) && !stream) || info.st_size < 0 || info.st_size > (1LL << 30))
+            return QStringLiteral("esyuprint accepts print files or pipes up to 1 GiB.");
         QByteArray buffer(1024 * 1024, Qt::Uninitialized);
         off_t offset = 0;
-        while (offset < info.st_size) {
+        QDeadlineTimer deadline(90000);
+        while (stream || offset < info.st_size) {
             if (*cancelled)
                 return QStringLiteral("Print request canceled.");
-            const auto amount = ::pread(descriptor.fileDescriptor(), buffer.data(),
-                                        qMin<off_t>(buffer.size(), info.st_size - offset), offset);
-            if (amount < 0 && errno == EINTR)
+            ssize_t amount;
+            if (stream) {
+                if (deadline.hasExpired())
+                    return QStringLiteral("Timed out receiving the print document.");
+                pollfd pending{descriptor.fileDescriptor(), POLLIN, 0};
+                const int ready = ::poll(&pending, 1, 100);
+                if (ready == 0 || (ready < 0 && errno == EINTR))
+                    continue;
+                if (ready < 0)
+                    return QString::fromLocal8Bit(std::strerror(errno));
+                amount = ::read(descriptor.fileDescriptor(), buffer.data(), buffer.size());
+            } else
+                amount = ::pread(descriptor.fileDescriptor(), buffer.data(),
+                                 qMin<off_t>(buffer.size(), info.st_size - offset), offset);
+            if (amount < 0 && (errno == EINTR || (stream && errno == EAGAIN)))
                 continue;
+            if (stream && amount == 0)
+                break;
             if (amount <= 0)
                 return QStringLiteral("Cannot read the complete print document.");
+            if (offset + amount > (1LL << 30))
+                return QStringLiteral("esyuprint accepts print documents up to 1 GiB.");
             if (output.write(buffer.constData(), amount) != amount)
                 return output.errorString();
             offset += amount;

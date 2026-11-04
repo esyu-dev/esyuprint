@@ -21,8 +21,10 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <QtTest>
 #include <sys/file.h>
+#include <unistd.h>
 
 static void writeFile(const QString &path, const QByteArray &data) {
     QFile file(path);
@@ -592,6 +594,64 @@ class SpoolTests : public QObject {
                      .contains(remove->mapRectToScene(QRectF(0, 0, remove->width(), remove->height()))),
                  true);
     }
+    void incomingCopyCountsUseAValidDefault_data() {
+        QTest::addColumn<QVariantMap>("settings");
+        QTest::addColumn<QString>("copies");
+        QTest::newRow("missing") << QVariantMap{} << QString("1");
+        QTest::newRow("empty") << QVariantMap{{"n-copies", ""}} << QString("1");
+        QTest::newRow("zero") << QVariantMap{{"n-copies", "0"}} << QString("1");
+        QTest::newRow("negative") << QVariantMap{{"n-copies", "-1"}} << QString("1");
+        QTest::newRow("invalid") << QVariantMap{{"n-copies", "invalid"}} << QString("1");
+        QTest::newRow("too-many") << QVariantMap{{"n-copies", "1000"}} << QString("1");
+        QTest::newRow("one") << QVariantMap{{"n-copies", "1"}} << QString("1");
+        QTest::newRow("multiple") << QVariantMap{{"n-copies", "2"}} << QString("2");
+        QTest::newRow("maximum") << QVariantMap{{"n-copies", "999"}} << QString("999");
+    }
+    void incomingCopyCountsUseAValidDefault() {
+        QFETCH(QVariantMap, settings);
+        QFETCH(QString, copies);
+        PrintHarness harness;
+
+        PrintRequest request(&harness.portal, {}, {}, {}, {}, settings, {}, {});
+
+        QCOMPARE(request.settings().value("n-copies").toString(), copies);
+    }
+    void portalAcceptsTheDefaultCopyCountWithoutEditing_data() {
+        QTest::addColumn<QString>("copies");
+        QTest::newRow("empty") << QString();
+        QTest::newRow("zero") << QString("0");
+        QTest::newRow("one") << QString("1");
+    }
+    void portalAcceptsTheDefaultCopyCountWithoutEditing() {
+        QFETCH(QString, copies);
+        QTest::failOnWarning(QRegularExpression(".*"));
+        PrintHarness harness(true);
+        if (!harness.ready)
+            QFAIL("Private print portal could not start");
+        QDBusPendingCallWatcher call(
+            harness.prepare("org.example.Test", "defaultcopies", {{"n-copies", copies}}));
+        if (!QTest::qWaitFor([&] { return harness.window() || call.isFinished(); }, 3000))
+            QFAIL("Print dialog did not open");
+        if (!harness.window())
+            QFAIL("Print dialog missing");
+        QPointer<PrintRequest> request = harness.portal.findChild<PrintRequest *>();
+        auto *button = findVisual(harness.window()->contentItem(), "printAcceptButton");
+
+        QTest::mouseClick(harness.window(), Qt::LeftButton, Qt::NoModifier,
+                          button->mapToScene(QPointF(button->width() / 2, button->height() / 2)).toPoint());
+        if (!QTest::qWaitFor([&] { return call.isFinished() || (request && !request->error().isEmpty()); },
+                             3000))
+            QFAIL("Print preparation did not finish");
+        if (!call.isFinished())
+            QFAIL(qPrintable(request->error()));
+        QDBusPendingReply<uint, QVariantMap> reply = call;
+        if (reply.isError() || reply.argumentAt<0>() != 0)
+            QFAIL("Print preparation failed");
+
+        QCOMPARE(
+            qdbus_cast<QVariantMap>(reply.argumentAt<1>().value("settings")).value("n-copies").toString(),
+            QString("1"));
+    }
     void printRangesAreConvertedToPortalZeroBasedPages() {
         PrintHarness harness;
         PrintRequest request(&harness.portal, {}, {}, {}, {}, {{"print-pages", "ranges"}}, {}, {});
@@ -1012,6 +1072,93 @@ class SpoolTests : public QObject {
 
         QCOMPARE(output.read(5), QByteArray("%PDF-"));
     }
+    void evinceRendersAllPagesThroughTheDesktopPortal_data() {
+        QTest::addColumn<QString>("copies");
+        QTest::newRow("empty") << QString();
+        QTest::newRow("zero") << QString("0");
+        QTest::newRow("one") << QString("1");
+    }
+    void evinceRendersAllPagesThroughTheDesktopPortal() {
+        QFETCH(QString, copies);
+        if (qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") && qEnvironmentVariableIsEmpty("DISPLAY"))
+            QSKIP("Evince integration needs a desktop display");
+        if (!QFileInfo("/usr/bin/evince").isExecutable())
+            QSKIP("Evince integration needs the optional evince package");
+        QTest::failOnWarning(QRegularExpression(".*"));
+        DesktopPortalHarness harness(false);
+        const auto source = harness.print.directory.filePath("evince-input.pdf");
+        const auto target = harness.print.directory.filePath("evince-output.pdf");
+        {
+            QPdfWriter writer(source);
+            QPainter painter(&writer);
+            painter.drawText(100, 100, "Evince first page");
+            writer.newPage();
+            painter.drawText(100, 100, "Evince second page");
+        }
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("GTK_USE_PORTAL", "1");
+        harness.application.setProcessEnvironment(env);
+        harness.application.start(
+            "/usr/bin/python3",
+            {"-I", "-c",
+             "import gi,sys\n"
+             "gi.require_version('Gtk','3.0')\n"
+             "gi.require_version('EvinceDocument','3.0')\n"
+             "gi.require_version('EvinceView','3.0')\n"
+             "from gi.repository import Gtk,Gio,GLib,EvinceDocument,EvinceView\n"
+             "EvinceDocument.init()\n"
+             "loop=GLib.MainLoop()\n"
+             "completed=[]\n"
+             "def response(connection,sender,path,interface,signal,parameters,data):\n"
+             "    code,results=parameters.unpack()\n"
+             "    if 'token' not in results:\n"
+             "        completed.append(code)\n"
+             "        loop.quit()\n"
+             "bus=Gio.bus_get_sync(Gio.BusType.SESSION,None)\n"
+             "bus.signal_subscribe('org.freedesktop.portal.Desktop','org.freedesktop.portal.Request',"
+             "'Response',None,None,Gio.DBusSignalFlags.NONE,response,None)\n"
+             "document=EvinceDocument.Document.factory_get_document(sys.argv[1])\n"
+             "operation=EvinceView.PrintOperation.new(document)\n"
+             "settings=Gtk.PrintSettings()\n"
+             "settings.set('n-copies',sys.argv[2])\n"
+             "operation.set_print_settings(settings)\n"
+             "operation.set_default_page_setup(Gtk.PageSetup())\n"
+             "operation.set_current_page(0)\n"
+             "operation.set_job_name('Evince file-only fixture')\n"
+             "window=Gtk.Window()\n"
+             "window.realize()\n"
+             "operation.run(window)\n"
+             "loop.run()\n"
+             "if completed!=[0]: raise RuntimeError('Evince submission failed')\n"
+             "output=EvinceDocument.Document.factory_get_document(sys.argv[3])\n"
+             "print(output.get_n_pages())\n",
+             QUrl::fromLocalFile(source).toString(), copies, QUrl::fromLocalFile(target).toString()});
+        if (!QTest::qWaitFor(
+                [&] { return harness.print.window() || harness.application.state() == QProcess::NotRunning; },
+                5000))
+            QFAIL("Evince print dialog did not open");
+        if (!harness.print.window())
+            QFAIL(qPrintable(QString::fromUtf8(harness.application.readAllStandardError())));
+        auto *request = harness.print.portal.findChild<PrintRequest *>();
+        request->setSetting("printer", "Print to File");
+        request->setOutputPath(target);
+        auto *accept = findVisual(harness.print.window()->contentItem(), "printAcceptButton");
+        if (!QTest::qWaitFor([&] { return accept->isEnabled(); }, 5000))
+            QFAIL("Printer discovery did not finish");
+
+        QTest::mouseClick(harness.print.window(), Qt::LeftButton, Qt::NoModifier,
+                          accept->mapToScene(QPointF(accept->width() / 2, accept->height() / 2)).toPoint());
+        if (!QTest::qWaitFor([&] { return harness.application.state() == QProcess::NotRunning; }, 20000)) {
+            for (auto *pending : harness.print.portal.findChildren<PrintRequest *>())
+                if (!pending->error().isEmpty())
+                    QFAIL(qPrintable(pending->error()));
+            QFAIL(qPrintable(QString::fromUtf8(harness.application.readAllStandardError())));
+        }
+        if (harness.application.exitCode() != 0)
+            QFAIL(qPrintable(QString::fromUtf8(harness.application.readAllStandardError())));
+
+        QCOMPARE(harness.application.readAllStandardOutput().trimmed(), QByteArray("2"));
+    }
     void desktopPortalCloseDismissesSpoolsDialog() {
         QTest::failOnWarning(QRegularExpression(".*"));
         DesktopPortalHarness harness;
@@ -1249,7 +1396,13 @@ class SpoolTests : public QObject {
 
         QCOMPARE(output.readAll(), QByteArray("Keep this existing document"));
     }
+    void portalSubmitsTheWholeDescriptorToAPrivateFile_data() {
+        QTest::addColumn<bool>("stream");
+        QTest::newRow("regular-file") << false;
+        QTest::newRow("browser-pipe") << true;
+    }
     void portalSubmitsTheWholeDescriptorToAPrivateFile() {
+        QFETCH(bool, stream);
         if (qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") && qEnvironmentVariableIsEmpty("DISPLAY"))
             QSKIP("GTK file-only integration needs a desktop display");
         QTest::failOnWarning(QRegularExpression(".*"));
@@ -1258,7 +1411,9 @@ class SpoolTests : public QObject {
             QFAIL("Private print portal could not start");
         const QString source = harness.directory.filePath("source.pdf"),
                       target = harness.directory.filePath("output.pdf");
-        {
+        if (stream)
+            writeFile(source, "%PDF-1.4\nBrowser pipe fixture\n%%EOF\n");
+        else {
             QPdfWriter writer(source);
             QPainter painter(&writer);
             painter.drawText(100, 100, "Generated portal file-descriptor fixture");
@@ -1285,10 +1440,35 @@ class SpoolTests : public QObject {
         QFile input(source);
         if (!input.open(QIODevice::ReadOnly))
             QFAIL("Cannot open source fixture");
-        input.seek(input.size());
-        QDBusPendingCallWatcher print(harness.print(QDBusUnixFileDescriptor(input.handle()),
-                                                    prepared.argumentAt<1>().value("token").toUInt(),
-                                                    "org.example.Test", "filesubmit"));
+        if (!stream)
+            input.seek(input.size());
+        QFile pipeReader, pipeWriter;
+        if (stream) {
+            int descriptors[2];
+            if (::pipe(descriptors) != 0)
+                QFAIL("Cannot create browser pipe fixture");
+            if (!pipeReader.open(descriptors[0], QIODevice::ReadOnly, QFileDevice::AutoCloseHandle) ||
+                !pipeWriter.open(descriptors[1], QIODevice::WriteOnly, QFileDevice::AutoCloseHandle))
+                QFAIL("Cannot open browser pipe fixture");
+        }
+        QDBusPendingCallWatcher print(harness.print(
+            QDBusUnixFileDescriptor(stream ? pipeReader.handle() : input.handle()),
+            prepared.argumentAt<1>().value("token").toUInt(), "org.example.Test", "filesubmit"));
+        if (stream) {
+            if (!QTest::qWaitFor(
+                    [&] {
+                        auto *request = harness.portal.findChild<PrintRequest *>();
+                        return print.isFinished() || (request && request->busy());
+                    },
+                    3000))
+                QFAIL("Portal did not begin receiving the browser pipe");
+            if (print.isFinished())
+                QFAIL("Portal returned before the browser supplied its document");
+            const auto document = input.readAll();
+            if (pipeWriter.write(document) != document.size() || !pipeWriter.flush())
+                QFAIL("Cannot write browser pipe fixture");
+            pipeWriter.close();
+        }
         if (!QTest::qWaitFor([&] { return print.isFinished() || harness.window(); }, 20000))
             QFAIL("File submission timed out");
         if (!print.isFinished()) {
@@ -1304,6 +1484,23 @@ class SpoolTests : public QObject {
         if (!original.open(QIODevice::ReadOnly) || !output.open(QIODevice::ReadOnly))
             QFAIL("Print output missing");
         QCOMPARE(output.readAll(), original.readAll());
+    }
+    void cancelingABrowserPipeStopsTheSpoolWorker() {
+        PrintHarness harness(false, false);
+        int descriptors[2];
+        if (::pipe(descriptors) != 0)
+            QFAIL("Cannot create browser pipe fixture");
+        QFile reader, writer;
+        if (!reader.open(descriptors[0], QIODevice::ReadOnly, QFileDevice::AutoCloseHandle) ||
+            !writer.open(descriptors[1], QIODevice::WriteOnly, QFileDevice::AutoCloseHandle))
+            QFAIL("Cannot open browser pipe fixture");
+        auto *request = new PrintRequest(&harness.portal, {}, {}, {}, "Canceled browser stream", {}, {}, {},
+                                         QDBusUnixFileDescriptor(reader.handle()));
+        request->activate(true);
+
+        request->cancel();
+
+        QCOMPARE(QThreadPool::globalInstance()->waitForDone(3000), true);
     }
     void dialogsOpenWithoutWarnings_data() {
         QTest::addColumn<QString>("name");

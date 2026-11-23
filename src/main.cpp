@@ -24,6 +24,13 @@ int main(int argc, char *argv[]) {
         qputenv("QT_QPA_PLATFORMTHEME", "generic");
         qputenv("NO_AT_BRIDGE", "1");
     }
+    if (command == "portal") {
+        // xdg-desktop-portal waits for this backend to claim its bus name. Platform
+        // themes such as qtengine read the portal's settings synchronously during
+        // startup, so they would block until the 25 s D-Bus timeout and stall the
+        // portal. The dialog is themed by Theme, so it needs no platform theme.
+        qputenv("QT_QPA_PLATFORMTHEME", "generic");
+    }
     QGuiApplication app(argc, argv);
     app.setApplicationName("esyuprint");
     app.setApplicationVersion("0.2.0");

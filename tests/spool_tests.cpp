@@ -1345,6 +1345,21 @@ class SpoolTests : public QObject {
         QDBusConnection::disconnectFromBus(name);
         QCOMPARE(reply.error().type(), QDBusError::AccessDenied);
     }
+    void duplexChoiceReachesCupsAsSides_data() {
+        QTest::addColumn<QString>("duplex");
+        QTest::addColumn<QString>("sides");
+        QTest::newRow("one-sided") << "simplex" << "one-sided";
+        QTest::newRow("long-edge") << "horizontal" << "two-sided-long-edge";
+        QTest::newRow("short-edge") << "vertical" << "two-sided-short-edge";
+    }
+    void duplexChoiceReachesCupsAsSides() {
+        QFETCH(QString, duplex);
+        QFETCH(QString, sides);
+        const auto settings = PrintJob::withCupsOptions({{"duplex", duplex}, {"printer", "Office"}});
+        QCOMPARE(settings.value("cups-sides").toString(), sides);
+        QCOMPARE(settings.value("duplex").toString(), duplex);
+        QCOMPARE(settings.value("printer").toString(), QString("Office"));
+    }
     void gtkSdkCanPrintToANewPrivateFileWithoutSubmittingAPrinterJob() {
         if (qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") && qEnvironmentVariableIsEmpty("DISPLAY"))
             QSKIP("GTK print-to-file integration needs a desktop display");

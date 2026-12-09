@@ -11,6 +11,8 @@ class PrintJob : public QObject {
     ~PrintJob() override;
     void start(const QString &file, const QString &title, const QVariantMap &settings,
                const QVariantMap &pageSetup, bool preview = false);
+    // GTK's CUPS backend forwards only cups-* keys; its dialog normally adds them.
+    static QVariantMap withCupsOptions(QVariantMap settings);
   signals:
     void finished(const QString &error);
 

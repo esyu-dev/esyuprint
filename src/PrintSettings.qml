@@ -301,11 +301,11 @@ ColumnLayout {
                         label: qsTr("One-sided")
                     },
                     {
-                        value: "vertical",
+                        value: "horizontal",
                         label: qsTr("Long-edge binding")
                     },
                     {
-                        value: "horizontal",
+                        value: "vertical",
                         label: qsTr("Short-edge binding")
                     }
                 ]

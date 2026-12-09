@@ -100,6 +100,17 @@ struct PrintJob::State {
 PrintJob::PrintJob(QObject *parent) : QObject(parent), m_state(std::make_unique<State>(this)) {}
 PrintJob::~PrintJob() = default;
 
+QVariantMap PrintJob::withCupsOptions(QVariantMap settings) {
+    // Same mapping as GTK's dialog: horizontal is DuplexNoTumble, vertical is DuplexTumble.
+    static const QMap<QString, QString> sides{{"simplex", "one-sided"},
+                                              {"horizontal", "two-sided-long-edge"},
+                                              {"vertical", "two-sided-short-edge"}};
+    const auto duplex = settings.value("duplex").toString();
+    if (sides.contains(duplex))
+        settings["cups-sides"] = sides.value(duplex);
+    return settings;
+}
+
 void PrintJob::start(const QString &file, const QString &title, const QVariantMap &settings,
                      const QVariantMap &pageSetup, bool preview) {
     auto &s = *m_state;
@@ -112,7 +123,7 @@ void PrintJob::start(const QString &file, const QString &title, const QVariantMa
         deleteLater();
         return;
     }
-    GVariant *settingVariant = variantMap(settings), *pageVariant = variantMap(pageSetup);
+    GVariant *settingVariant = variantMap(withCupsOptions(settings)), *pageVariant = variantMap(pageSetup);
     s.settings = gtk_print_settings_new_from_gvariant(settingVariant);
     s.page = gtk_page_setup_new_from_gvariant(pageVariant);
     g_variant_unref(settingVariant);
